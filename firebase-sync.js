@@ -59,8 +59,47 @@ window.addEventListener("offline", () => {
     if (usuarioActualUID) actualizarIndicadorSync("sin-conexion");
 });
 window.addEventListener("online", () => {
-    if (usuarioActualUID) actualizarIndicadorSync("guardado");
+    if (usuarioActualUID && cargaInicialCompleta) actualizarIndicadorSync("guardado");
 });
+
+// ── PANTALLA DE CARGA / ERROR DE CARGA ─────────────────────────
+// Cubre la app hasta que los datos de la nube estén cargados. Si la carga falla, la app
+// queda bloqueada con un botón "Reintentar": nunca se debe trabajar sobre datos vacíos,
+// porque el siguiente guardado reemplazaría todo el historial de la nube.
+function mostrarPantallaCarga(estado) {
+    let el = document.getElementById("cargaOverlay");
+    if (!el) {
+        el = document.createElement("div");
+        el.id = "cargaOverlay";
+        el.className = "login-overlay";
+        el.innerHTML = `
+            <div class="login-box" role="status" aria-live="polite">
+                <h2 id="cargaTitulo"></h2>
+                <p class="login-sub" id="cargaTexto"></p>
+                <div id="cargaAcciones">
+                    <button type="button" class="btn-primary" id="btnReintentarCarga">Reintentar</button>
+                    <button type="button" class="btn-primary" id="btnSalirCarga" style="margin-top:10px; background:#86868B;">Cerrar sesión</button>
+                </div>
+            </div>`;
+        document.body.appendChild(el);
+        el.querySelector("#btnReintentarCarga").addEventListener("click", () => {
+            if (usuarioActualUID) cargarDatosDesdeNube(usuarioActualUID);
+        });
+        el.querySelector("#btnSalirCarga").addEventListener("click", cerrarSesionFirebase);
+    }
+    const esError = estado === "error";
+    el.querySelector("#cargaTitulo").textContent = esError ? "No se pudieron cargar tus datos" : "Cargando tus datos…";
+    el.querySelector("#cargaTexto").textContent = esError
+        ? "Tu información en la nube no se modificó. Revisa tu conexión a internet y vuelve a intentarlo."
+        : "Un momento, por favor.";
+    el.querySelector("#cargaAcciones").style.display = esError ? "block" : "none";
+    el.classList.add("visible");
+}
+
+function ocultarPantallaCarga() {
+    const el = document.getElementById("cargaOverlay");
+    if (el) el.classList.remove("visible");
+}
 
 // ── DOMINIO OBLIGATORIO ────────────────────────────────────────
 // Solo se permite iniciar sesión con un correo que termine en @ishopgroup.com
@@ -173,6 +212,9 @@ function limpiarEstadoLocalCompleto() {
 
 // ── ESTADO DE AUTENTICACIÓN ────────────────────────────────────
 auth.onAuthStateChanged(user => {
+    // Al cambiar de usuario no se guarda nada hasta terminar de cargar sus propios datos.
+    cargaInicialCompleta = false;
+    clearTimeout(timeoutGuardadoNube);
     const overlay = document.getElementById("loginOverlay");
     const btnCerrarSesion = document.getElementById("btnCerrarSesion");
 
@@ -188,7 +230,7 @@ auth.onAuthStateChanged(user => {
         cargarDatosDesdeNube(user.uid);
     } else {
         usuarioActualUID = null;
-        cargaInicialCompleta = false;
+        ocultarPantallaCarga();
         if (typeof limpiarEstadoLocalCompleto === "function") limpiarEstadoLocalCompleto();
         overlay.classList.add("visible");
         if (btnCerrarSesion) btnCerrarSesion.style.display = "none";
@@ -209,7 +251,12 @@ function mostrarNombreTienda(email) {
 
 // ── CARGA DE DATOS DEL USUARIO DESDE FIRESTORE ─────────────────
 function cargarDatosDesdeNube(uid) {
-    db.collection("usuarios").doc(uid).get().then(docSnap => {
+    cargaInicialCompleta = false;
+    mostrarPantallaCarga("cargando");
+    // source: "server" obliga a leer de la nube. Sin internet falla (y se muestra "Reintentar")
+    // en vez de responder con una copia local vacía que parecería una cuenta nueva.
+    db.collection("usuarios").doc(uid).get({ source: "server" }).then(docSnap => {
+        if (usuarioActualUID !== uid) return; // ya se cerró sesión o entró otro usuario
         if (docSnap.exists) {
             const d = docSnap.data();
             if (d.datosPorMes) {
@@ -270,19 +317,30 @@ function cargarDatosDesdeNube(uid) {
             // restauran igual que el resto del estado global no ligado a un mes en particular.
             if (d.horarioPresets)    { horarioPresets = d.horarioPresets; localStorage.setItem("horarioPresets", JSON.stringify(horarioPresets)); }
 
+            // Los datos ya están completos en memoria: desde aquí es seguro guardar.
+            cargaInicialCompleta = true;
+            ocultarPantallaCarga();
             reRenderizarTodo();
             mostrarAlerta("Datos cargados desde la nube.", "success");
             actualizarIndicadorSync("guardado");
         } else {
             // Usuario nuevo: aún no tiene datos en la nube, se sube lo que haya localmente (o valores vacíos)
+            cargaInicialCompleta = true;
+            ocultarPantallaCarga();
             guardarNubeInmediato();
         }
-        cargaInicialCompleta = true;
     }).catch(err => {
         console.error("Error cargando datos de Firebase:", err);
-        mostrarAlerta("No se pudieron cargar los datos de la nube. Revisa tu conexión.", "warning");
+        if (usuarioActualUID !== uid) return;
+        // Los datos sí cargaron y lo que falló fue pintar la pantalla: no hace falta bloquear.
+        if (cargaInicialCompleta) {
+            mostrarAlerta("Tus datos cargaron, pero algo no se mostró bien. Recarga la página.", "warning");
+            return;
+        }
+        // IMPORTANTE: cargaInicialCompleta se queda en false. En este punto la memoria está
+        // vacía, y permitir guardar borraría en la nube todos los meses del usuario.
         actualizarIndicadorSync("error");
-        cargaInicialCompleta = true; // permite seguir trabajando localmente aunque falle la nube
+        mostrarPantallaCarga("error");
     });
 }
 
@@ -319,7 +377,8 @@ function programarGuardadoNube() {
 }
 
 function guardarNubeInmediato() {
-    if (!usuarioActualUID) return;
+    // Nunca subir nada si los datos de la nube no se han cargado (ver cargarDatosDesdeNube).
+    if (!usuarioActualUID || !cargaInicialCompleta) return;
     actualizarIndicadorSync("guardando");
     // datosPorMes ya contiene, para el mes seleccionado, exactamente lo mismo que appData/
     // METAS_SOS/METAS_TIENDA (son la misma referencia en memoria), así que basta con subir
