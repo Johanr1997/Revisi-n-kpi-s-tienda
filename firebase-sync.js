@@ -215,6 +215,18 @@ auth.onAuthStateChanged(user => {
     // Al cambiar de usuario no se guarda nada hasta terminar de cargar sus propios datos.
     cargaInicialCompleta = false;
     clearTimeout(timeoutGuardadoNube);
+
+    // Si había una sesión abierta y se cerró (o entró otro usuario, por ejemplo desde otra
+    // pestaña), se borra lo local y se recarga la página. Así no queda nada de la cuenta
+    // anterior en pantalla ni en los formularios, que se podría guardar en la cuenta nueva.
+    if (usuarioActualUID && (!user || user.uid !== usuarioActualUID)) {
+        usuarioActualUID = null;
+        limpiarEstadoLocalCompleto();
+        document.body.style.visibility = "hidden";
+        window.location.reload();
+        return;
+    }
+
     const overlay = document.getElementById("loginOverlay");
     const btnCerrarSesion = document.getElementById("btnCerrarSesion");
 
@@ -327,6 +339,8 @@ function cargarDatosDesdeNube(uid) {
             // Usuario nuevo: aún no tiene datos en la nube, se sube lo que haya localmente (o valores vacíos)
             cargaInicialCompleta = true;
             ocultarPantallaCarga();
+            // Se pinta la app vacía para no dejar a la vista datos de una sesión anterior.
+            reRenderizarTodo();
             guardarNubeInmediato();
         }
     }).catch(err => {
